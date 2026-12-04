@@ -7,7 +7,7 @@
       "name": "yankeedoodle",
       "source": "./",
       "description": "Makes Claude write American English instead of British, and adds an audit that converts a whole codebase.",
-      "version": "1.2.0"
+      "version": "1.3.0"
     }
   ]
 }

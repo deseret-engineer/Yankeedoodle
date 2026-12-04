@@ -25,13 +25,23 @@ claude plugin install yankeedoodle@yankeedoodle
 | *(nothing)* | Once installed it's always on. Every session, and every subagent Claude launches, starts with a short note telling Claude to write American English. The note is added again after the conversation is compacted. |
 | `/yankeedoodle` | Loads the full rules: spelling tables, grammar, vocabulary, and what to leave alone. Claude also loads them on its own when it's writing a lot of text. |
 | `/yankeedoodle <file>` | Converts one file or a piece of text to American English. |
-| `/yankeedoodle audit [path]` | Sends a Sonnet subagent to convert the codebase at `path` (default: the current directory) to American English, then reports back. |
+| `/yankeedoodle audit [lite\|full] [path]` | Sends a Sonnet subagent to convert the codebase at `path` (default: the current directory) to American English, then reports back. See [audit modes](#audit-modes). |
 
 If another skill or command is also named `yankeedoodle`, use the full name: `/yankeedoodle:yankeedoodle`.
 
 When Claude edits existing code, it writes its own new text in American English. It doesn't rewrite British spellings on lines it wasn't changing, and it calls existing functions by their real names, so diffs stay clean. Converting what's already there is the audit's job.
 
 To turn off the always-on note, set `YANKEEDOODLE_REMINDER=off` in your environment (or in `env` in Claude Code's `settings.json`). `/yankeedoodle` still works.
+
+### Audit modes
+
+| Mode | Command | Changes | Leaves alone |
+|---|---|---|---|
+| **lite** | `/yankeedoodle audit lite` | Comments, docstrings and documents. Nothing the program runs. Cheapest: no Opus. | Every string, name, key, data file, and code block in docs. |
+| **default** | `/yankeedoodle audit` | Everything lite does, plus messages people read (logs, errors, UI) and internal names. Public names keep working through deprecated aliases. | Stored or external contracts (config keys, file formats, database columns, env vars, CLI flags): reported for you to decide. |
+| **full** | `/yankeedoodle audit full` | Everything this repo owns, down to large changes, each made backward-compatible where possible. Config keys read both spellings, database columns get a migration, moved modules leave a shim, and flags and env vars keep their old names as aliases. Docs, tests and the changelog are updated, and breaking changes are listed. Needs git. | Only what the repo doesn't own: the language and its standard library, third-party code, formats outside systems read, proper nouns, quotations, license text. |
+
+Every mode leaves its changes uncommitted for you to review.
 
 ### What the audit does
 

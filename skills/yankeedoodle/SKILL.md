@@ -1,7 +1,7 @@
 ---
 name: yankeedoodle
-description: Write in American English, not British. Use whenever writing or editing prose, docs, READMEs, code comments, docstrings, UI strings, error messages, commit messages, or identifiers, so spelling (color, organize, analyze, center, defense, traveled, gray) and grammar/usage follow US conventions. Run "/yankeedoodle audit [path]" to send a subagent through a codebase converting British spellings to American.
-argument-hint: "[audit [path] [--model sonnet|opus|haiku]]"
+description: Write in American English, not British. Use whenever writing or editing prose, docs, READMEs, code comments, docstrings, UI strings, error messages, commit messages, or identifiers, so spelling (color, organize, analyze, center, defense, traveled, gray) and grammar/usage follow US conventions. Run "/yankeedoodle audit [lite|full] [path]" to send a subagent through a codebase converting British spellings to American (lite: docs and comments only; full: code too, including large backward-compatible changes).
+argument-hint: "[audit [lite|full] [path] [--model sonnet|opus|haiku]]"
 ---
 
 # Yankee Doodle: American English
@@ -62,18 +62,27 @@ Do not "Americanize" things that must stay as they are:
 
 ## Audit mode
 
-`/yankeedoodle audit [path]` converts a codebase to American English. **Delegate it**: launch one subagent with the Agent tool (`subagent_type: "general-purpose"`, `model: "sonnet"`, `description: "Americanize codebase spelling"`) and do not edit files yourself while it runs. Sonnet leads the audit and fixes the text. It hands any code renames to an Opus agent, and unsure wording questions to Haiku. If the user names a different model for the lead (for example `audit --model opus`), use that instead; leave the flag out of the target path. If you have no way to launch a subagent, do the audit yourself by following `audit.md` directly.
+`/yankeedoodle audit [lite|full] [path] [--model NAME]` converts a codebase to American English. There are three modes:
 
-Target directory: the path after `audit` in the arguments if one was given, otherwise the current working directory. Resolve it to an absolute path before writing the brief.
+| Mode | Changes | Leaves alone |
+|---|---|---|
+| `lite` | Comments, docstrings, and documents (Markdown, reST, text). Nothing the program runs. | Every string literal, name, key, and data file. |
+| default | Everything lite does, plus messages people read (logs, errors, UI copy) and internal names. Public names keep a deprecated alias. | Stored or external contracts: config keys, file formats, DB columns, env vars, CLI flags. These are reported for the user to decide. |
+| `full` | Everything, down to large changes when needed, each done backward-compatibly where possible: config keys read both spellings, DB columns get a migration, modules get a re-export shim, flags and env vars get aliases. Docs, tests, and the changelog are updated, and breaking changes are listed. | Only what this repo doesn't own: the language, its standard library, third-party code, formats other systems read, proper nouns, quotations, license text. |
 
-Brief the subagent with this prompt, filling in the two paths:
+**Parse the arguments.** After `audit`, the word `lite` or `full` (or the flags `--lite` / `--full`) picks the mode; otherwise it's default. If there's both a directory and a mode word with the same name, the word is the mode unless the user wrote it as a path (`./lite`). The rest is an optional path (default: the current working directory; resolve it to an absolute path) and an optional `--model NAME` for the lead agent.
 
-> Convert the codebase at `<TARGET>` from British to American English. Your full instructions are in `<SKILL_DIR>/audit.md`; read that file first and follow it exactly. The scanner is `<SKILL_DIR>/scan.py`. When done, reply with the report format that file describes.
+**Delegate it**: launch one subagent with the Agent tool (`subagent_type: "general-purpose"`, `model: "sonnet"` unless the user named a model, `description: "Americanize codebase (<mode>)"`) and do not edit files yourself while it runs. Sonnet leads the audit and fixes the text. Outside lite mode, it hands code changes to an Opus agent; unsure wording questions and particularly long documents go to Haiku. If you have no way to launch a subagent, do the audit yourself by following `audit.md` directly.
+
+Brief the subagent with this prompt, filling in the mode and the two paths:
+
+> Convert the codebase at `<TARGET>` from British to American English in **<MODE>** mode (lite, default, or full). Your full instructions are in `<SKILL_DIR>/audit.md`; read that file first and follow it exactly, including the rules for this mode. The tools (`scan.py`, `apply.py`, `refs.py`) are in `<SKILL_DIR>`. When done, reply with the report format that file describes.
 
 `<SKILL_DIR>` is the directory this SKILL.md lives in: `${CLAUDE_SKILL_DIR}`. If that still reads literally as a variable, use the "Base directory for this skill" path shown when the skill loaded. It must be an absolute path, since the subagent can't see this skill.
 
-Before launching: if the target is a git repository with uncommitted changes, tell the user, since the audit's edits will mix with theirs; continue unless they object. If the target is not under version control, warn that changes won't be easy to revert and ask before proceeding.
+Before launching:
+- If the target is a git repository with uncommitted changes, tell the user, since the audit's edits will mix with theirs; continue unless they object.
+- If the target is not under version control, warn that changes won't be easy to revert and ask before proceeding. For **full** mode, don't proceed without version control unless the user insists.
+- For **full** mode, tell the user in one line that it may make large changes (migrations, aliases, shims, renamed files) and that nothing will be committed.
 
-While it works, the subagent may launch an Opus agent for code renames, and Haiku agents for unsure wording and bulk edits in long documents; that's expected.
-
-When the subagent finishes, relay its report to the user: what was changed, the identifier renames, anything skipped and why, what the second opinions settled, what needs the user's decision, and the test result.
+When the subagent finishes, relay its report to the user: the mode, what was changed, the code changes and their compatibility measures, any breaking changes, anything skipped and why, what needs the user's decision, and the test result. After a lite audit, mention that a default or full audit would also handle the code names it reported.
