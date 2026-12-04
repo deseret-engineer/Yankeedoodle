@@ -2,7 +2,19 @@
 """Find British spellings in a codebase and suggest American ones.
 
 Usage: scan.py [PATH ...] [--summary | --json] [--identifiers-only]
-               [--exclude GLOB ...]
+               [--kind KINDS] [--token NAME ...] [--exclude GLOB ...]
+
+Every hit has an id (for apply.py's --only/--skip) and a kind, the sort of
+text it sits in:
+  prose      Markdown, reST and plain-text documents, outside code spans
+  md-code    code blocks and `inline code` in documents
+  comment    code comments
+  docstring  Python triple-quoted strings
+  string     string literals in code: log messages, but also lookup keys
+  code       code: variable, function and class names
+  data       JSON, YAML, TOML, INI and similar: keys and values
+  markup     HTML, XML, Vue and Svelte outside comments
+  text       anything the scanner can't classify
 
 Splits camelCase, PascalCase, snake_case, kebab-case and SCREAMING_CASE, so
 `initialiseColour` and `ANALYSE_TIMEOUT` are caught. Words inside URLs and
@@ -162,7 +174,7 @@ for pair in MISC.replace("\n", "|").split("|"):
 # Multi-word phrases, matched case-insensitively on the raw line.
 PHRASES = [(re.compile(r"\bper\s+cent\b", re.I), "percent")]
 
-# --------------------------------------------------------------- scanning
+# --------------------------------------------------------------- files
 # Always skipped: other people's code and tool caches.
 VENDOR_DIRS = {".git", "node_modules", "vendor", "third_party", "third-party",
                "bower_components", "site-packages", ".venv", "venv",
@@ -216,7 +228,7 @@ def ignored(rel, pats):
 
 
 def files(root):
-    """Yield paths relative to root."""
+    """Yield paths relative to root, with forward slashes."""
     if os.path.isfile(root):
         yield os.path.basename(root)
         return
@@ -239,6 +251,168 @@ def files(root):
             yield os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
 
 
+def read_text(path, limit=4_000_000):
+    """The file's text, or None for binary or unreadable files."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(limit)
+    except OSError:
+        return None
+    if b"\0" in raw[:8192]:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def split_lines(text):
+    """Split on \\n only (as editors and git do), dropping a trailing \\r."""
+    return [l[:-1] if l.endswith("\r") else l for l in text.split("\n")]
+
+
+def iter_files(root, pats=()):
+    """Yield (relative path, absolute path, lines) for every scannable file."""
+    base = root if os.path.isdir(root) else os.path.dirname(root)
+    for rel in files(root):
+        path = os.path.join(base, rel)
+        if SKIP_FILES.search(rel) or ignored(rel, pats) or not os.path.isfile(path):
+            continue
+        text = read_text(path)
+        if text is not None:
+            yield rel, path, split_lines(text)
+
+
+# ------------------------------------------------------ what kind of text
+_LINE_COMMENT = {}
+for _exts, _mark in [
+    (".py .pyi .sh .bash .zsh .fish .rb .pl .pm .r .jl .nim .ex .exs .cr .tf "
+     ".mk .cmake .ps1 .coffee .gitignore .dockerignore", "#"),
+    (".js .jsx .ts .tsx .mjs .cjs .c .h .cc .cpp .cxx .hpp .hh .cs .java .kt "
+     ".kts .swift .go .rs .scala .dart .php .qml .zig .groovy .gradle .proto "
+     ".v .sv .glsl .hlsl .wgsl .jsonc .scss .less .sol", "//"),
+    (".sql .lua .hs .elm .ada", "--"),
+    (".erl .hrl .m", "%"),
+    (".el .clj .cljs .lisp .scm .rkt .asm .s", ";"),
+    (".vim", '"')]:
+    for _e in _exts.split():
+        _LINE_COMMENT[_e] = _mark
+_NAME_COMMENT = {"makefile", "dockerfile", "gemfile", "rakefile", "justfile",
+                 "cmakelists.txt", "vagrantfile", "brewfile", "procfile"}
+_ONLY_DOUBLE = {".rs", ".clj", ".cljs", ".el", ".lisp", ".scm", ".rkt", ".hs",
+                ".elm", ".ml"}
+_BACKTICK = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go"}
+_DATA = {".json": None, ".yaml": "#", ".yml": "#", ".toml": "#", ".ini": ";",
+         ".cfg": "#", ".conf": "#", ".env": "#", ".properties": "#",
+         ".csv": None, ".tsv": None}
+_MARKUP = {".html", ".htm", ".xhtml", ".xml", ".vue", ".svelte", ".plist",
+           ".xaml", ".csproj"}
+_PROSE = {".rst", ".txt", ".adoc", ".asciidoc", ".org", ""}
+TRIPLE = ('"' * 3, "'" * 3)
+
+
+class Classifier:
+    """Labels each character of a file's lines with a kind, one line at a time."""
+
+    def __init__(self, rel, first_line=""):
+        name = rel.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        ext = os.path.splitext(name)[1]
+        self.default, self.line_c, self.block, self.triple = "text", None, None, False
+        self.quotes, self.md = {}, False
+        if name in _NAME_COMMENT or (first_line.startswith("#!") and ext not in _LINE_COMMENT):
+            self.default, self.line_c = "code", "#"
+            self.quotes = {'"': "string", "'": "string"}
+        elif ext in (".md", ".markdown", ".mdx"):
+            self.default, self.md = "prose", True
+            self.block, self.quotes = ("<!--", "-->"), {"`": "md-code"}
+        elif ext == ".tex":
+            self.default, self.line_c = "prose", "%"
+        elif ext in _PROSE:
+            self.default, self.quotes = "prose", {"`": "md-code"}
+        elif ext in _DATA:
+            self.default, self.line_c = "data", _DATA[ext]
+        elif ext in _MARKUP:
+            self.default, self.block = "markup", ("<!--", "-->")
+        elif ext == ".css":
+            self.default, self.block = "code", ("/*", "*/")
+        elif ext in _LINE_COMMENT:
+            self.default, self.line_c = "code", _LINE_COMMENT[ext]
+            if self.line_c == "//":
+                self.block = ("/*", "*/")
+            q = '"' if ext in _ONLY_DOUBLE else ("'" if ext == ".vim" else "\"'")
+            if ext in _BACKTICK:
+                q += "`"
+            self.quotes = {c: "string" for c in q}
+            self.triple = ext in (".py", ".pyi")
+        self.block_end = self.triple_q = self.fence = None
+
+    def feed(self, line):
+        n = len(line)
+        out = [self.default] * n
+
+        def mark(a, b, k):
+            for x in range(a, min(b, n)):
+                out[x] = k
+
+        if self.md:
+            st = line.lstrip()
+            if self.fence:
+                if st.startswith(self.fence):
+                    self.fence = None
+                return ["md-code"] * n
+            if st.startswith(("```", "~~~")):
+                self.fence = st[:3]
+                return ["md-code"] * n
+        i = 0
+        while i < n:
+            if self.block_end:
+                j = line.find(self.block_end, i)
+                e = n if j < 0 else j + len(self.block_end)
+                mark(i, e, "comment")
+                i = e
+                if j >= 0:
+                    self.block_end = None
+                continue
+            if self.triple_q:
+                j = line.find(self.triple_q, i)
+                e = n if j < 0 else j + 3
+                mark(i, e, "docstring")
+                i = e
+                if j >= 0:
+                    self.triple_q = None
+                continue
+            if self.line_c and line.startswith(self.line_c, i):
+                mark(i, n, "comment")
+                break
+            if self.block and line.startswith(self.block[0], i):
+                self.block_end = self.block[1]
+                mark(i, i + len(self.block[0]), "comment")
+                i += len(self.block[0])
+                continue
+            if self.triple and line.startswith(TRIPLE, i):
+                self.triple_q = line[i:i + 3]
+                mark(i, i + 3, "docstring")
+                i += 3
+                continue
+            c = line[i]
+            if c in self.quotes:
+                if c == "`":
+                    k = len(line) - i - len(line[i:].lstrip("`"))
+                    j = line.find("`" * k, i + k)
+                    if j < 0:
+                        i += k
+                        continue
+                    e = j + k
+                else:
+                    j = i + 1
+                    while j < n and line[j] != c:
+                        j += 2 if line[j] == "\\" else 1
+                    e = min(j + 1, n)
+                mark(i, e, self.quotes[c])
+                i = e
+                continue
+            i += 1
+        return out
+
+
+# --------------------------------------------------------------- scanning
 def match_case(src, dst):
     if src.isupper() and len(src) > 1:
         return dst.upper()
@@ -247,7 +421,7 @@ def match_case(src, dst):
     return dst
 
 
-def scan_line(line):
+def scan_line(line, kinds=None):
     if IGNORE_MARK.search(line):
         return
     # Blank out URLs and emails but keep columns stable.
@@ -258,32 +432,23 @@ def scan_line(line):
             sub = sm.group()
             am = D.get(sub.lower())
             if am:
-                yield (tm.start() + sm.start() + 1, sub, match_case(sub, am),
-                       tok, tok.lower() != sub.lower())
+                c = tm.start() + sm.start()
+                yield (c + 1, sub, match_case(sub, am), tok,
+                       tok.lower() != sub.lower(), kinds[c] if kinds else "text")
     for rx, am in PHRASES:
         for m in rx.finditer(clean):
             yield (m.start() + 1, m.group(), match_case(m.group(), am),
-                   m.group(), False)
+                   m.group(), False, kinds[m.start()] if kinds else "text")
 
 
 def scan(root, pats):
-    base = root if os.path.isdir(root) else os.path.dirname(root)
     hits, nfiles = [], 0
-    for rel in files(root):
-        path = os.path.join(base, rel)
-        if SKIP_FILES.search(rel) or ignored(rel, pats) or not os.path.isfile(path):
-            continue
-        try:
-            with open(path, "rb") as fh:
-                raw = fh.read(4_000_000)
-        except OSError:
-            continue
-        if b"\0" in raw[:8192]:
-            continue
+    for rel, path, lines in iter_files(root, pats):
         nfiles += 1
-        text = raw.decode("utf-8", errors="replace")
+        cl = Classifier(rel, lines[0] if lines else "")
         off = False
-        for ln, line in enumerate(text.splitlines(), 1):
+        for ln, line in enumerate(lines, 1):
+            kinds = cl.feed(line)
             if OFF_MARK.search(line):
                 off = True
             if ON_MARK.search(line):
@@ -291,12 +456,29 @@ def scan(root, pats):
                 continue
             if off:
                 continue
-            for col, brit, amer, tok, ident in scan_line(line):
+            for col, brit, amer, tok, ident, kind in scan_line(line, kinds):
                 hits.append({"file": rel, "line": ln, "col": col,
                              "british": brit, "american": amer, "token": tok,
-                             "identifier": ident,
+                             "identifier": ident, "kind": kind,
                              "context": line.strip()[:200]})
     return hits, nfiles
+
+
+def scan_paths(paths, exclude=()):
+    """Scan several paths. Returns (root, hits, nfiles); hit files are relative to root."""
+    absps = [os.path.abspath(p) for p in paths]
+    dirs = [p if os.path.isdir(p) else os.path.dirname(p) for p in absps]
+    root = dirs[0] if len(dirs) == 1 else os.path.commonpath(dirs)
+    hits, nfiles = [], 0
+    for p, d in zip(absps, dirs):
+        h, n = scan(p, load_ignores(d, exclude))
+        for x in h:
+            x["file"] = os.path.relpath(os.path.join(d, x["file"]), root).replace(os.sep, "/")
+        hits += h
+        nfiles += n
+    for i, h in enumerate(hits, 1):
+        h["id"] = i
+    return root, hits, nfiles
 
 
 def main():
@@ -306,44 +488,48 @@ def main():
                     help="files or directories to scan (default: .)")
     out = ap.add_mutually_exclusive_group()
     out.add_argument("--summary", action="store_true",
-                     help="counts by word and by file instead of every hit")
-    out.add_argument("--json", action="store_true", help="JSON output")
+                     help="counts by kind, word and file instead of every hit")
+    out.add_argument("--json", action="store_true",
+                     help='JSON {"root": ..., "hits": [...]}: the input for apply.py')
     ap.add_argument("--identifiers-only", "--include-identifiers-only",
                     action="store_true", dest="ident",
                     help="only hits inside multi-part names like initialiseColour")
+    ap.add_argument("--kind", metavar="KINDS",
+                    help="only these kinds, comma-separated (e.g. prose,comment)")
+    ap.add_argument("--token", action="append", default=[], metavar="NAME",
+                    help="only hits inside this exact name, e.g. favourite_teas "
+                         "(repeatable); for renames with apply.py")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                     help="skip matching paths (repeatable)")
     a = ap.parse_args()
 
-    hits, nfiles = [], 0
     for p in a.paths:
-        root = os.path.abspath(p)
-        if not os.path.exists(root):
+        if not os.path.exists(p):
             ap.error(f"no such path: {p}")
-        h, n = scan(root, load_ignores(root if os.path.isdir(root)
-                                       else os.path.dirname(root), a.exclude))
-        if len(a.paths) > 1:
-            for x in h:
-                x["file"] = os.path.join(p, x["file"]) if os.path.isdir(root) else p
-        hits += h
-        nfiles += n
+    root, hits, nfiles = scan_paths(a.paths, a.exclude)
     if a.ident:
         hits = [h for h in hits if h["identifier"]]
+    if a.kind:
+        want = {k.strip() for k in a.kind.split(",")}
+        hits = [h for h in hits if h["kind"] in want]
+    if a.token:
+        hits = [h for h in hits if h["token"] in a.token]
 
     if a.json:
-        json.dump(hits, sys.stdout, indent=1)
+        json.dump({"root": root, "hits": hits}, sys.stdout, indent=1)
         print()
     elif a.summary:
-        c = Counter(f"{h['british'].lower()} -> {h['american'].lower()}" for h in hits)
-        fc = Counter(h["file"] for h in hits)
-        ni = sum(h["identifier"] for h in hits)
         if not hits:
             print(f"No British spellings found in {nfiles} files.")
         else:
+            c = Counter(f"{h['british'].lower()} -> {h['american'].lower()}" for h in hits)
+            kc = Counter(h["kind"] for h in hits)
+            fc = Counter(h["file"] for h in hits)
+            ni = sum(h["identifier"] for h in hits)
             print(f"{len(hits)} hits ({ni} inside identifiers) in {len(fc)} of "
-                  f"{nfiles} files scanned\n")
-        if hits:
-            print("By word:")
+                  f"{nfiles} files scanned under {root}\n")
+            print("By kind: " + ", ".join(f"{k} {v}" for k, v in kc.most_common()))
+            print("\nBy word:")
             for k, v in c.most_common():
                 print(f"  {v:5}  {k}")
             print("\nBy file:")
@@ -351,9 +537,9 @@ def main():
                 print(f"  {v:5}  {k}")
     else:
         for h in hits:
-            tag = f" (in identifier {h['token']})" if h["identifier"] else ""
-            print(f"{h['file']}:{h['line']}:{h['col']}: {h['british']} -> "
-                  f"{h['american']}{tag}\n    {h['context']}")
+            tag = f", in identifier {h['token']}" if h["identifier"] else ""
+            print(f"#{h['id']} {h['file']}:{h['line']}:{h['col']}: {h['british']} -> "
+                  f"{h['american']} [{h['kind']}{tag}]\n    {h['context']}")
         if not hits:
             print(f"No British spellings found in {nfiles} files.")
     sys.exit(1 if hits else 0)

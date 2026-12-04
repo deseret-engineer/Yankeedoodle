@@ -1,7 +1,7 @@
 ---
 name: yankeedoodle
 description: Write in American English, not British. Use whenever writing or editing prose, docs, READMEs, code comments, docstrings, UI strings, error messages, commit messages, or identifiers, so spelling (color, organize, analyze, center, defense, traveled, gray) and grammar/usage follow US conventions. Run "/yankeedoodle audit [path]" to send a subagent through a codebase converting British spellings to American.
-argument-hint: "[audit [path]]"
+argument-hint: "[audit [path] [--model sonnet|opus|haiku]]"
 ---
 
 # Yankee Doodle: American English
@@ -62,7 +62,7 @@ Do not "Americanize" things that must stay as they are:
 
 ## Audit mode
 
-`/yankeedoodle audit [path]` converts a codebase to American English. **Delegate it**: launch one subagent with the Agent tool (`subagent_type: "general-purpose"`, `description: "Americanize codebase spelling"`) and do not edit files yourself while it runs. If you have no way to launch a subagent, do the audit yourself by following `audit.md` directly.
+`/yankeedoodle audit [path]` converts a codebase to American English. **Delegate it**: launch one subagent with the Agent tool (`subagent_type: "general-purpose"`, `model: "sonnet"`, `description: "Americanize codebase spelling"`) and do not edit files yourself while it runs. Sonnet leads the audit and fixes the text. It hands any code renames to an Opus agent, and unsure wording questions to Haiku. If the user names a different model for the lead (for example `audit --model opus`), use that instead; leave the flag out of the target path. If you have no way to launch a subagent, do the audit yourself by following `audit.md` directly.
 
 Target directory: the path after `audit` in the arguments if one was given, otherwise the current working directory. Resolve it to an absolute path before writing the brief.
 
@@ -74,6 +74,6 @@ Brief the subagent with this prompt, filling in the two paths:
 
 Before launching: if the target is a git repository with uncommitted changes, tell the user, since the audit's edits will mix with theirs; continue unless they object. If the target is not under version control, warn that changes won't be easy to revert and ask before proceeding.
 
-While it works, the subagent may ask Haiku or Sonnet helper agents for a second opinion on cases it's unsure about; that's expected.
+While it works, the subagent may launch an Opus agent for code renames, and Haiku agents for unsure wording and bulk edits in long documents; that's expected.
 
 When the subagent finishes, relay its report to the user: what was changed, the identifier renames, anything skipped and why, what the second opinions settled, what needs the user's decision, and the test result.

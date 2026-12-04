@@ -25,7 +25,7 @@ claude plugin install yankeedoodle@yankeedoodle
 | *(nothing)* | Once installed it's always on. Every session, and every subagent Claude launches, starts with a short note telling Claude to write American English. The note is added again after the conversation is compacted. |
 | `/yankeedoodle` | Loads the full rules: spelling tables, grammar, vocabulary, and what to leave alone. Claude also loads them on its own when it's writing a lot of text. |
 | `/yankeedoodle <file>` | Converts one file or a piece of text to American English. |
-| `/yankeedoodle audit [path]` | Sends a subagent to convert the codebase at `path` (default: the current directory) to American English, then reports back. |
+| `/yankeedoodle audit [path]` | Sends a Sonnet subagent to convert the codebase at `path` (default: the current directory) to American English, then reports back. |
 
 If another skill or command is also named `yankeedoodle`, use the full name: `/yankeedoodle:yankeedoodle`.
 
@@ -41,16 +41,34 @@ To turn off the always-on note, set `YANKEEDOODLE_REMINDER=off` in your environm
    - **Text** (comments, docs, messages, UI copy): fixed.
    - **Internal names** (variables, functions, files used only in this repo): renamed everywhere they are used.
    - **Leave alone** (language and standard-library names like Python's `CancelledError`, third-party APIs, public library APIs, database columns, config keys, env vars, proper nouns like *Ministry of Defence*, quotes, license text, generated files, `en-GB` locale files): kept, and listed with the reason. <!-- yankeedoodle: ignore -->
-4. Batches the cases it's unsure about and asks cheap, read-only helper agents for a second opinion: **Haiku** for wording calls (proper noun? quotation?) and **Sonnet** for code calls (public API? used outside the repo?). Their answers are advice. When they're unsure or disagree, the spelling stays as it is and goes on the list for you to decide.
+4. Uses scripts for the mechanical work (see [Tools](#tools)) and the right model for each judgment call:
+   - **Sonnet** leads: it scans, sorts every hit, fixes comments, docs and messages, and checks the result.
+   - **Haiku** answers the wording questions Sonnet is unsure about (proper noun? quotation?), in one batch. In long documents, Haiku editors also apply Sonnet's list of fixes (up to three at once, on separate files). Sonnet decides what changes, keeps code blocks out of their hands, and checks every diff afterward.
+   - **Opus** gets all the code names in one batch. It decides whether each is safe to rename (public API? looked up by string? a config key users already have?), does the renames or adds deprecated aliases, and runs the tests. If there's nothing to rename, Opus isn't called.
+
+   Use `/yankeedoodle audit --model opus` (or `haiku`) to change the lead model.
 5. Reruns the scan and the tests, and leaves the changes **uncommitted** so you can review the diff.
 
-You can also run the scanner on its own:
+### Tools
+
+The audit agents use three scripts. You can run them yourself too; they only need Python 3.
+
+<!-- yankeedoodle: off -->
+| Script | What it does |
+|---|---|
+| `scan.py` | Finds British spellings, including inside `camelCase`, `snake_case` and `SCREAMING_CASE` names. Every hit has an id and a **kind**: `prose`, `comment`, `docstring`, `string`, `code`, `md-code` (code in docs), `data` (JSON/YAML/TOML), `markup`. |
+| `apply.py` | Applies chosen hits from `scan.py --json`. Pick hits by id or kind. By default it only changes prose, comments and docstrings, never names. It checks each word is still where the scan found it, and keeps line endings. |
+| `refs.py` | Is a name safe to rename? Lists every use and flags risks: exported, part of a published package, in a manifest or entry point, built at runtime (`f"serialise_{kind}"`), used as a string or data key, mentioned in the docs. Then it gives a verdict: `INTERNAL`, `REVIEW`, `EXTERNAL` or `NOT FOUND`. |
 
 ```bash
-python3 skills/yankeedoodle/scan.py path/to/repo --summary   # counts by word and by file
-python3 skills/yankeedoodle/scan.py path/to/repo             # every hit with context
-python3 skills/yankeedoodle/scan.py path/to/repo --json
+S=skills/yankeedoodle
+python3 $S/scan.py path/to/repo --summary                # counts by kind, word and file
+python3 $S/scan.py path/to/repo                          # every hit: #id file:line:col [kind]
+python3 $S/scan.py path/to/repo --json > /tmp/hits.json
+python3 $S/apply.py /tmp/hits.json --skip 4,9 --dry-run  # fix text in docs/comments, show the diff
+python3 $S/refs.py path/to/repo initialiseColour colour_scheme   # safe to rename?
 ```
+<!-- yankeedoodle: on -->
 
 It exits with code 1 when it finds anything, so it also works as a CI check. Words inside URLs and email addresses are ignored. To keep something British on purpose:
 

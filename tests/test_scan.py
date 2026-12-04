@@ -1,4 +1,4 @@
-"""Tests for skills/yankeedoodle/scan.py. Run: python3 -m unittest discover tests"""
+"""Tests for scan.py. Run: python3 -m unittest discover tests"""
 import json
 import os
 import subprocess
@@ -13,7 +13,7 @@ SCAN = os.path.join(HERE, "..", "skills", "yankeedoodle", "scan.py")
 def run(root, *args):
     p = subprocess.run([sys.executable, SCAN, root, "--json", *args],
                        capture_output=True, text=True)
-    return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else [])
+    return p.returncode, (json.loads(p.stdout)["hits"] if p.stdout.strip() else [])
 
 
 def write(root, rel, text):
@@ -113,6 +113,51 @@ class ScanTest(unittest.TestCase):
         self.assertEqual((code, hits[0]["file"]), (1, "dirty.md"))
         bad = subprocess.run([sys.executable, SCAN, "--bogus"], capture_output=True)
         self.assertEqual(bad.returncode, 2)
+
+
+class KindTest(unittest.TestCase):
+    """What kind of text each hit is in."""
+
+    def kinds(self, name, text):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, name, text)
+            _, hits = run(root)
+            return [(h["british"], h["kind"]) for h in hits]
+
+    def test_python(self):
+        src = ('# colour comment\n'
+               'def f(favourite=1):\n'
+               '    """Analyse it.\n'
+               '    Still the docstring: behaviour.\n'
+               '    """\n'
+               '    log("cancelled")  # centre\n')
+        self.assertEqual(self.kinds("a.py", src), [
+            ("colour", "comment"), ("favourite", "code"), ("Analyse", "docstring"),
+            ("behaviour", "docstring"), ("cancelled", "string"), ("centre", "comment")])
+
+    def test_js_block_comment_and_template(self):
+        src = "/* colour\n behaviour */ const x = `grey`; // centre\nlet favourite;\n"
+        self.assertEqual(self.kinds("a.ts", src), [
+            ("colour", "comment"), ("behaviour", "comment"), ("grey", "string"),
+            ("centre", "comment"), ("favourite", "code")])
+
+    def test_markdown(self):
+        src = ("Colour text with `colour_key` inline.\n"
+               "```python\nbehaviour = 1\n```\n"
+               "<!-- centre -->\nOrganise.\n")
+        self.assertEqual(self.kinds("a.md", src), [
+            ("Colour", "prose"), ("colour", "md-code"), ("behaviour", "md-code"),
+            ("centre", "comment"), ("Organise", "prose")])
+
+    def test_data_files(self):
+        self.assertEqual(self.kinds("a.yaml", "colour: grey  # favourite\n"),
+                         [("colour", "data"), ("grey", "data"), ("favourite", "comment")])
+        self.assertEqual(self.kinds("a.json", '{"colour": 1}'), [("colour", "data")])
+
+    def test_extensionless(self):
+        self.assertEqual(self.kinds("CHANGELOG", "Colour fix"), [("Colour", "prose")])
+        self.assertEqual(self.kinds("bin/tool", "#!/bin/sh\n# colour\necho grey\n"),
+                         [("colour", "comment"), ("grey", "code")])
 
 
 if __name__ == "__main__":
