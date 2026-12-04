@@ -235,7 +235,8 @@ def files(root):
         dirs[:] = sorted(x for x in dirs if x not in skip
                          and (not x.startswith(".") or x in (".github", ".claude", ".gitlab")))
         for f in sorted(fs):
-            yield os.path.relpath(os.path.join(d, f), root)
+            # Always forward slashes, so skip rules work the same on Windows.
+            yield os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
 
 
 def match_case(src, dst):
