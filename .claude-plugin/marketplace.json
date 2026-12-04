@@ -1,0 +1,13 @@
+{
+  "name": "yankeedoodle",
+  "owner": { "name": "Deseret-engineer" },
+  "description": "Yankee Doodle: American English for Claude Code.",
+  "plugins": [
+    {
+      "name": "yankeedoodle",
+      "source": "./",
+      "description": "Makes Claude write American English instead of British, and adds an audit that converts a whole codebase.",
+      "version": "1.0.0"
+    }
+  ]
+}

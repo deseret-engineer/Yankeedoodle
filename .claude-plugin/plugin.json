@@ -1,0 +1,10 @@
+{
+  "name": "yankeedoodle",
+  "version": "1.0.0",
+  "description": "Makes Claude write American English (spelling, grammar, usage) instead of British, and adds an audit that converts a whole codebase.",
+  "author": { "name": "Deseret-engineer" },
+  "homepage": "https://github.com/deseret-engineer/yankeedoodle",
+  "repository": "https://github.com/deseret-engineer/yankeedoodle",
+  "license": "MIT",
+  "keywords": ["american-english", "spelling", "localization", "style", "audit"]
+}
