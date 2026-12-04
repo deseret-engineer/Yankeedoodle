@@ -1,0 +1,22 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Scanner tests
+        run: python -m unittest discover tests -v
+      - name: Manifests are valid JSON
+        run: python -c "import json; [json.load(open(f)) for f in ('.claude-plugin/plugin.json', '.claude-plugin/marketplace.json', 'hooks/hooks.json')]"
+      - name: Hook prints valid JSON
+        shell: bash
+        run: sh hooks/session-start.sh SessionStart | python -c "import json,sys; d=json.load(sys.stdin); assert 'American English' in d['hookSpecificOutput']['additionalContext']"
+      - name: Dogfood - this repo is in American English
+        run: python skills/yankeedoodle/scan.py . --summary

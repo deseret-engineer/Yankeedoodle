@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
 """Find British spellings in a codebase and suggest American ones.
 
-Usage: scan.py [PATH] [--json] [--summary] [--include-identifiers-only]
+Usage: scan.py [PATH ...] [--summary | --json] [--identifiers-only]
+               [--exclude GLOB ...]
 
-Splits camelCase, PascalCase, snake_case and kebab-case, so `initialiseColour`
-and `ANALYSE_TIMEOUT` are caught. Uses `git ls-files` inside a git repo (so
+Splits camelCase, PascalCase, snake_case, kebab-case and SCREAMING_CASE, so
+`initialiseColour` and `ANALYSE_TIMEOUT` are caught. Words inside URLs and
+email addresses are ignored. Uses `git ls-files` inside a git repo (so
 .gitignore is respected); otherwise walks the tree, skipping vendored and
-build directories. Exit code: 0 if clean, 1 if anything was found.
+build directories.
+
+To keep something British on purpose:
+  - put `yankeedoodle: ignore` in a comment on the same line, or
+  - skip a block: `yankeedoodle: off` before it, `yankeedoodle: on` after, or
+  - list glob patterns, one per line, in a `.yankeedoodleignore` file at the
+    root of the scanned path (`#` starts a comment), or
+  - pass --exclude GLOB.
+
+Exit code: 0 if clean, 1 if anything was found, 2 on bad usage.
 """
+import argparse
+import fnmatch
 import json
 import os
 import re
@@ -33,7 +46,13 @@ urban vapor  western human item alphabet anonym
 canonical fossil hypothes ideal immun magnet mechan miniatur
 moistur motor natural pasteur patron proselyt
 recapital revital satir scandal secular sensit
-special subsid tantal terror vandal verbal victim vocal""".split()
+special subsid tantal terror vandal verbal victim vocal social commercial
+contextual conceptual operational international raster discret binar linear
+regular lemmat container virtual parallel modular polymer oxid ion agon
+antagon dramat energ fantas hypnot metabol moral ostrac pressur public
+romantic strateg systemat weapon colon desensit decentral demoral destabil
+dehuman depersonal econom evangel formal synthes pulver compartmental
+sensational""".split()
 for s in ISE:
     for bs, as_ in [("ise", "ize"), ("ises", "izes"), ("ised", "ized"),
                     ("ising", "izing"), ("iser", "izer"), ("isers", "izers"),
@@ -46,7 +65,9 @@ for s in ["anal", "paral", "catal", "electrol", "hydrol"]:
     for bs, as_ in [("yse", "yze"), ("ysed", "yzed"), ("yses", "yzes"),
                     ("ysing", "yzing"), ("yser", "yzer"), ("ysers", "yzers")]:
         add(s + bs, s + as_)
-D.pop("analyses", None)   # also the plural of "analysis"
+# "-yses" is also the plural of "-ysis" (analyses, paralyses, catalyses).
+for k in [k for k in D if k.endswith("yses")]:
+    del D[k]
 
 # -our words
 OUR = {"colour": ["", "s", "ed", "ing", "ful", "less", "ise", "ised", "isation", "map", "space", "way"],
@@ -60,7 +81,7 @@ OUR = {"colour": ["", "s", "ed", "ing", "ful", "less", "ise", "ised", "isation",
        "rumour": ["", "s", "ed"],
        "harbour": ["", "s", "ed", "ing"],
        "armour": ["", "ed", "y"],
-       "vapour": ["", "s", "ware"],
+       "vapour": ["", "s", "ware", "ise", "ised", "ising", "isation"],
        "savour": ["", "s", "ed", "ing", "y"],
        "endeavour": ["", "s", "ed", "ing"],
        "odour": ["", "s", "less"],
@@ -107,9 +128,18 @@ marshalling marshaling|tunnelled tunneled|channelled channeled|channelling chann
 totalled totaled|totalling totaling|counsellor counselor|jewellery jewelry
 woollen woolen|enrol enroll|enrols enrolls|enrolment enrollment|enrolments enrollments
 fulfil fulfill|fulfils fulfills|fulfilment fulfillment|instalment installment
-instalments installments|skilful skillful|wilful willful|dialled dialed|dialling dialing
-queueing queuing|paediatric pediatric|anaemia anemia|haemoglobin hemoglobin
+instalments installments|skilful skillful|wilful willful|dialled dialed|dialling dialing|marvellous marvelous
+counselling counseling|counsellors counselors|equalled equaled|equalling equaling
+unravelled unraveled|unravelling unraveling|skilfully skillfully|wilfully willfully
+instil instill|instils instills|distil distill|distils distills|enthral enthrall
+judgemental judgmental|paediatric pediatric|anaemia anemia|haemoglobin hemoglobin
 encyclopaedia encyclopedia|oesophagus esophagus|oestrogen estrogen|foetus fetus
+anaesthesia anesthesia|anaesthetic anesthetic|anaesthetics anesthetics
+haemorrhage hemorrhage|orthopaedic orthopedic|leukaemia leukemia
+diarrhoea diarrhea|oedema edema|caesium cesium|aeon eon|aeons eons
+palaeontology paleontology|sulphate sulfate|sulphates sulfates|sulphide sulfide
+sulphuric sulfuric|pyjama pajama|ploughs plows|ploughed plowed|moulds molds
+moulded molded|moulding molding|smouldering smoldering
 grey gray|greys grays|greyed grayed|greyscale grayscale|greyish grayish
 programme program|programmes programs|tyre tire|tyres tires|cheque check|cheques checks
 aluminium aluminum|plough plow|mould mold|mouldy moldy|smoulder smolder
@@ -129,107 +159,202 @@ for pair in MISC.replace("\n", "|").split("|"):
     if b != a:
         add(b, a)
 
+# Multi-word phrases, matched case-insensitively on the raw line.
+PHRASES = [(re.compile(r"\bper\s+cent\b", re.I), "percent")]
+
 # --------------------------------------------------------------- scanning
-SKIP_DIRS = {".git", "node_modules", "vendor", "third_party", "third-party",
-             "dist", "build", "target", "out", ".venv", "venv", "env",
-             "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", ".next",
-             ".nuxt", "coverage", "site-packages", ".cargo", "Pods", ".gradle"}
+# Always skipped: other people's code and tool caches.
+VENDOR_DIRS = {".git", "node_modules", "vendor", "third_party", "third-party",
+               "bower_components", "site-packages", ".venv", "venv",
+               "__pycache__", ".tox", ".mypy_cache", ".pytest_cache",
+               ".ruff_cache", ".cargo", "Pods", ".gradle", ".terraform"}
+# Also skipped when not in a git repo (in a repo, .gitignore decides).
+BUILD_DIRS = {"dist", "build", "target", "out", "env", ".next", ".nuxt",
+              "coverage", ".idea", ".vscode", ".cache"}
 SKIP_FILES = re.compile(
     r"(^|/)(LICEN[CS]E|COPYING|NOTICE|AUTHORS)(\.\w+)?$|"
     r"\.(lock|min\.js|min\.css|map|svg|png|jpe?g|gif|ico|webp|pdf|woff2?|ttf|"
     r"otf|eot|zip|gz|tar|xz|bz2|7z|jar|class|so|dylib|dll|exe|o|a|pyc|wasm|"
-    r"mp[34]|wav|ogg|mov|avi|bin|dat|db|sqlite)$|"
+    r"mp[34]|wav|ogg|mov|avi|bin|dat|db|sqlite|snap)$|"
     r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|"
-    r"poetry\.lock|go\.sum|Gemfile\.lock|composer\.lock)$|"
-    r"(^|/)(en[-_]GB|en[-_]AU|en[-_]NZ|en[-_]IE)(/|\.|$)", re.I)
+    r"poetry\.lock|uv\.lock|go\.sum|Gemfile\.lock|composer\.lock|"
+    r"\.yankeedoodleignore)$|"
+    r"(^|/)(en[-_]GB|en[-_]AU|en[-_]NZ|en[-_]IE|en[-_]ZA|en[-_]IN)(/|\.|$)", re.I)
 
 TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SUB = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+URLISH = re.compile(r"\b(?:[a-z][a-z0-9+.-]*://|www\.)\S+|[\w.+-]+@[\w-]+\.[\w.-]+", re.I)
+IGNORE_MARK = re.compile(r"yankeedoodle\s*:\s*ignore", re.I)
+OFF_MARK = re.compile(r"yankeedoodle\s*:\s*off\b", re.I)
+ON_MARK = re.compile(r"yankeedoodle\s*:\s*on\b", re.I)
+
+
+def load_ignores(root, extra):
+    pats = list(extra)
+    f = os.path.join(root, ".yankeedoodleignore")
+    if os.path.isfile(f):
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    pats.append(line)
+    return pats
+
+
+def ignored(rel, pats):
+    rel = rel.replace(os.sep, "/")
+    for p in pats:
+        p = p.rstrip("/")
+        if p.startswith("/"):
+            p = p[1:]
+            if fnmatch.fnmatch(rel, p) or rel.startswith(p + "/"):
+                return True
+        elif (fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, "*/" + p)
+              or rel.startswith(p + "/") or ("/" + p + "/") in ("/" + rel)):
+            return True
+    return False
 
 
 def files(root):
+    """Yield paths relative to root."""
+    if os.path.isfile(root):
+        yield os.path.basename(root)
+        return
     try:
         out = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached",
                               "--others", "--exclude-standard"],
                              capture_output=True, check=True).stdout
-        paths = [p for p in out.decode().split("\0") if p]
-        for p in paths:
-            if not any(part in SKIP_DIRS for part in p.split("/")):
-                yield os.path.join(root, p)
+        for p in sorted(set(out.decode("utf-8", "replace").split("\0"))):
+            if p and not any(part in VENDOR_DIRS for part in p.split("/")):
+                yield p
         return
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
+    skip = VENDOR_DIRS | BUILD_DIRS
     for d, dirs, fs in os.walk(root):
-        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")]
-        for f in fs:
-            yield os.path.join(d, f)
+        dirs[:] = sorted(x for x in dirs if x not in skip
+                         and (not x.startswith(".") or x in (".github", ".claude", ".gitlab")))
+        for f in sorted(fs):
+            yield os.path.relpath(os.path.join(d, f), root)
 
 
 def match_case(src, dst):
-    if src.isupper():
+    if src.isupper() and len(src) > 1:
         return dst.upper()
     if src[0].isupper():
         return dst[0].upper() + dst[1:]
     return dst
 
 
-def scan(root):
-    hits = []
-    for path in files(root):
-        rel = os.path.relpath(path, root)
-        if SKIP_FILES.search(rel) or not os.path.isfile(path):
+def scan_line(line):
+    if IGNORE_MARK.search(line):
+        return
+    # Blank out URLs and emails but keep columns stable.
+    clean = URLISH.sub(lambda m: " " * len(m.group()), line)
+    for tm in TOKEN.finditer(clean):
+        tok = tm.group()
+        for sm in SUB.finditer(tok):
+            sub = sm.group()
+            am = D.get(sub.lower())
+            if am:
+                yield (tm.start() + sm.start() + 1, sub, match_case(sub, am),
+                       tok, tok.lower() != sub.lower())
+    for rx, am in PHRASES:
+        for m in rx.finditer(clean):
+            yield (m.start() + 1, m.group(), match_case(m.group(), am),
+                   m.group(), False)
+
+
+def scan(root, pats):
+    base = root if os.path.isdir(root) else os.path.dirname(root)
+    hits, nfiles = [], 0
+    for rel in files(root):
+        path = os.path.join(base, rel)
+        if SKIP_FILES.search(rel) or ignored(rel, pats) or not os.path.isfile(path):
             continue
         try:
             with open(path, "rb") as fh:
                 raw = fh.read(4_000_000)
-            if b"\0" in raw[:8192]:
-                continue
-            text = raw.decode("utf-8", errors="replace")
         except OSError:
             continue
+        if b"\0" in raw[:8192]:
+            continue
+        nfiles += 1
+        text = raw.decode("utf-8", errors="replace")
+        off = False
         for ln, line in enumerate(text.splitlines(), 1):
-            for tm in TOKEN.finditer(line):
-                tok = tm.group()
-                for sm in SUB.finditer(tok):
-                    sub = sm.group()
-                    am = D.get(sub.lower())
-                    if am:
-                        hits.append({
-                            "file": rel, "line": ln,
-                            "col": tm.start() + sm.start() + 1,
-                            "british": sub, "american": match_case(sub, am),
-                            "token": tok,
-                            "identifier": tok != sub,
-                            "context": line.strip()[:200],
-                        })
-    return hits
+            if OFF_MARK.search(line):
+                off = True
+            if ON_MARK.search(line):
+                off = False
+                continue
+            if off:
+                continue
+            for col, brit, amer, tok, ident in scan_line(line):
+                hits.append({"file": rel, "line": ln, "col": col,
+                             "british": brit, "american": amer, "token": tok,
+                             "identifier": ident,
+                             "context": line.strip()[:200]})
+    return hits, nfiles
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    flags = {a for a in sys.argv[1:] if a.startswith("--")}
-    root = os.path.abspath(args[0] if args else ".")
-    hits = scan(root)
-    if "--include-identifiers-only" in flags:
+    ap = argparse.ArgumentParser(
+        description="Find British spellings and suggest American ones.")
+    ap.add_argument("paths", nargs="*", default=["."],
+                    help="files or directories to scan (default: .)")
+    out = ap.add_mutually_exclusive_group()
+    out.add_argument("--summary", action="store_true",
+                     help="counts by word and by file instead of every hit")
+    out.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("--identifiers-only", "--include-identifiers-only",
+                    action="store_true", dest="ident",
+                    help="only hits inside multi-part names like initialiseColour")
+    ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                    help="skip matching paths (repeatable)")
+    a = ap.parse_args()
+
+    hits, nfiles = [], 0
+    for p in a.paths:
+        root = os.path.abspath(p)
+        if not os.path.exists(root):
+            ap.error(f"no such path: {p}")
+        h, n = scan(root, load_ignores(root if os.path.isdir(root)
+                                       else os.path.dirname(root), a.exclude))
+        if len(a.paths) > 1:
+            for x in h:
+                x["file"] = os.path.join(p, x["file"]) if os.path.isdir(root) else p
+        hits += h
+        nfiles += n
+    if a.ident:
         hits = [h for h in hits if h["identifier"]]
-    if "--json" in flags:
+
+    if a.json:
         json.dump(hits, sys.stdout, indent=1)
         print()
-    elif "--summary" in flags:
+    elif a.summary:
         c = Counter(f"{h['british'].lower()} -> {h['american'].lower()}" for h in hits)
         fc = Counter(h["file"] for h in hits)
-        print(f"{len(hits)} hits in {len(fc)} files under {root}\n")
-        print("By word:")
-        for k, v in c.most_common():
-            print(f"  {v:5}  {k}")
-        print("\nBy file:")
-        for k, v in fc.most_common():
-            print(f"  {v:5}  {k}")
+        ni = sum(h["identifier"] for h in hits)
+        if not hits:
+            print(f"No British spellings found in {nfiles} files.")
+        else:
+            print(f"{len(hits)} hits ({ni} inside identifiers) in {len(fc)} of "
+                  f"{nfiles} files scanned\n")
+        if hits:
+            print("By word:")
+            for k, v in c.most_common():
+                print(f"  {v:5}  {k}")
+            print("\nBy file:")
+            for k, v in fc.most_common():
+                print(f"  {v:5}  {k}")
     else:
         for h in hits:
             tag = f" (in identifier {h['token']})" if h["identifier"] else ""
             print(f"{h['file']}:{h['line']}:{h['col']}: {h['british']} -> "
                   f"{h['american']}{tag}\n    {h['context']}")
+        if not hits:
+            print(f"No British spellings found in {nfiles} files.")
     sys.exit(1 if hits else 0)
 
 
